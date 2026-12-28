@@ -2,6 +2,20 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.2.0] - 2026-12-28
+
+### Fixed
+- Detect Gemini 2026 filename-chip attachment previews (including `.png` -> `.jpg` renames) and composer upload spinners to prevent duplicate `drag_drop`/`file_input` retries, and restore sibling-card generated image fallback while preserving continuation history isolation.
+- Scope continuation replies and images to the new turn. Verify uploads one file at a time, reject missing or duplicate previews and check cancellation before dispatch and submission.
+- Protect terminal states against late or repeated callbacks. Validate saved output by mode, acknowledge completion from persisted metadata, and stage large image transfers in chunks.
+- Keep generation and export results separate. Retry an export with `bridge_cli.py export <job_id> [--output-dir PATH]`. Resolve output paths at the client.
+- Return claims received while paused. Persist blocked state until manual resume and focus the worker tab without navigating away.
+- Cancel unfinished `submit --wait` submissions at the wait deadline. Accept promptless MCP fetch with a conversation URL.
+- Lock the jobs directory before recovery, check detached startup and stop only the registered instance. Reload the extension and restart the server together when upgrading.
+
+### Tests
+- Added Python integration tests and dependency-free Node.js tests for MV3 dispatch, DOM behavior, and failed transfers. Both suites run in CI.
+
 ## [1.1.0] - 2026-12-28
 
 ### Added

@@ -5,6 +5,7 @@ import json
 import os
 import secrets
 import shutil
+import tempfile
 import threading
 import time
 import urllib.error
@@ -14,7 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 18765
 BASE_DIR = Path(__file__).resolve().parent
@@ -50,6 +51,19 @@ ALLOWED_ATTACHMENT_EXTS = {
 
 MAX_ATTACHMENTS = 10
 MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024  # 20 MB per attachment
+MAX_STAGED_BYTES = 256 * 1024 * 1024
+
+
+def _image_extension(raw: bytes) -> str | None:
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if raw.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if raw.startswith((b"GIF87a", b"GIF89a")):
+        return ".gif"
+    if raw.startswith(b"RIFF") and raw[8:12] == b"WEBP":
+        return ".webp"
+    return None
 
 
 def _sanitize_stem(stem: str) -> str:
@@ -118,7 +132,7 @@ class JobStore:
         claimed_stale_sec: float = 35.0,
         running_stale_sec: float = 75.0,
     ) -> None:
-        self.jobs_dir = Path(jobs_dir)
+        self.jobs_dir = Path(jobs_dir).resolve()
         self.jobs_dir.mkdir(parents=True, exist_ok=True)
         self.claimed_stale_sec = float(claimed_stale_sec)
         self.running_stale_sec = float(running_stale_sec)
@@ -127,6 +141,7 @@ class JobStore:
         self._cond = threading.Condition(self._lock)
         self._jobs: dict[str, dict[str, Any]] = {}
         self._runtime: dict[str, dict[str, float]] = {}
+        self._staged: dict[str, dict[int, Any]] = {}
 
         self._worker_last_seen: float = 0.0
         self._worker_id: str | None = None
@@ -191,6 +206,16 @@ class JobStore:
             active = sum(1 for j in self._jobs.values() if j["status"] in ACTIVE_STATUSES)
             return {"queued": queued, "active": active, "total": len(self._jobs)}
 
+    def _release_locked(self, job_id: str) -> None:
+        self._runtime.pop(job_id, None)
+        for stream in self._staged.pop(job_id, {}).values():
+            stream.close()
+
+    def close(self) -> None:
+        with self._lock:
+            for job_id in list(self._staged):
+                self._release_locked(job_id)
+
     def _reap_stale_locked(self) -> None:
         now = time.monotonic()
         changed = False
@@ -215,6 +240,8 @@ class JobStore:
 
             if reason:
                 job["status"] = "timeout"
+                job["progress"] = "timeout"
+                self._release_locked(job_id)
                 job["error"] = reason
                 job["completed_at"] = utc_now_iso()
                 self._persist_locked(job)
@@ -385,6 +412,8 @@ class JobStore:
                 "images": [],
                 "output_dir": resolved_output_dir,
                 "exported_dir": None,
+                "export_status": "not_started" if resolved_output_dir else "not_requested",
+                "export_error": None,
                 "warnings": [],
                 "error": None,
                 "diagnostics": None,
@@ -499,6 +528,7 @@ class JobStore:
             if not job or job["status"] != "claimed":
                 return
             job["status"] = "queued"
+            self._worker_status = "idle"
             job["claimed_at"] = None
             job["worker_id"] = None
             job["progress"] = "queued"
@@ -523,12 +553,12 @@ class JobStore:
             if not job:
                 raise KeyError(f"Unknown job_id: {job_id}")
 
-            if job["status"] in TERMINAL_STATUSES:
+            if job["status"] not in ACTIVE_STATUSES:
                 return {
                     "ok": True,
                     "job_id": job_id,
                     "status": job["status"],
-                    "should_cancel": job["status"] in ("cancelled", "timeout"),
+                    "should_cancel": True,
                 }
 
             now_mono = time.monotonic()
@@ -555,6 +585,31 @@ class JobStore:
                 "should_cancel": False,
             }
 
+    def stage_image(self, job_id: str, index: int, offset: int, data: str) -> int:
+        """Accept retryable slices of oversized completions. No published files yet."""
+        if not isinstance(index, int) or not 0 <= index < 256 or not isinstance(offset, int) or offset < 0:
+            raise ValueError("Invalid image index or offset")
+        if not isinstance(data, str) or not data:
+            raise ValueError("Missing image data")
+        raw = base64.b64decode(data, validate=True)
+        with self._lock:
+            self._reap_stale_locked()
+            if self._jobs[job_id]["status"] != "running":
+                raise ValueError("Job is no longer running")
+            parts = self._staged.setdefault(job_id, {})
+            if index not in parts:
+                parts[index] = tempfile.TemporaryFile(dir=self.jobs_dir)
+            stream = parts[index]
+            if offset > stream.seek(0, os.SEEK_END):
+                raise ValueError("Missing previous image part")
+            total = sum(s.seek(0, os.SEEK_END) for i, s in parts.items() if i != index)
+            if total + offset + len(raw) > MAX_STAGED_BYTES:
+                raise ValueError("Staged image limit exceeded")
+            stream.seek(offset)
+            stream.write(raw)
+            stream.truncate()
+            return stream.tell()
+
     def complete_job(
         self,
         job_id: str,
@@ -571,18 +626,22 @@ class JobStore:
             raise ValueError(f"Invalid terminal status: {status!r}")
 
         with self._lock:
-            self._worker_last_seen = time.monotonic()
-            self._worker_status = "idle"
+            self._reap_stale_locked()
             job = self._jobs.get(job_id)
             if not job:
                 raise KeyError(f"Unknown job_id: {job_id}")
+            if job["status"] in TERMINAL_STATUSES:
+                return dict(job)
+            if job["status"] not in ACTIVE_STATUSES:
+                raise ValueError("Job has not been claimed")
+            self._worker_last_seen = time.monotonic()
+            self._worker_status = "idle"
+            job = dict(job)
 
             job_dir = self._job_dir(job_id)
             job_dir.mkdir(parents=True, exist_ok=True)
 
-            # Respect prior user cancellation so a racing worker does not overwrite it.
-            effective_status = job["status"] if job["status"] == "cancelled" else status
-
+            warnings = list(warnings or [])
             saved_images: list[dict[str, Any]] = []
             if images:
                 img_dir = job_dir / "images"
@@ -590,14 +649,22 @@ class JobStore:
                 for idx, item in enumerate(images, start=1):
                     b64 = item.get("data_base64") or ""
                     mime = (item.get("mime_type") or "image/png").split(";")[0].strip().lower()
-                    if not b64:
-                        continue
-                    ext = ALLOWED_IMAGE_MIME.get(mime, ".png")
+                    ext = ALLOWED_IMAGE_MIME.get(mime)
                     if "," in b64 and b64.startswith("data:"):
                         b64 = b64.split(",", 1)[1]
                     try:
-                        raw = base64.b64decode(b64, validate=True)
-                    except Exception:
+                        if "staged_bytes" in item:
+                            stream = self._staged[job_id][idx - 1]
+                            stream.seek(0)
+                            raw = stream.read()
+                            if len(raw) != item["staged_bytes"]:
+                                raise ValueError("Incomplete image")
+                        else:
+                            raw = base64.b64decode(b64, validate=True)
+                        if not ext or _image_extension(raw) != ext:
+                            raise ValueError("Invalid image signature")
+                    except (KeyError, ValueError):
+                        warnings.append(f"Image {idx} is invalid or incomplete and was not saved.")
                         continue
                     filename = f"img_{idx:02d}{ext}"
                     img_path = img_dir / filename
@@ -614,11 +681,16 @@ class JobStore:
 
             result_path = job_dir / "result.md"
             result_text = result_markdown or ""
+            if status == "succeeded":
+                if job["mode"] == "image" and not saved_images:
+                    status, error = "failed", "No valid generated image was saved."
+                elif not result_text.strip() and (job["mode"] in ("text", "deep_research") or not saved_images):
+                    status, error = "failed", "No usable response was saved."
             result_path.write_text(result_text, encoding="utf-8")
 
-            job["status"] = effective_status
-            job["completed_at"] = job.get("completed_at") or utc_now_iso()
-            job["progress"] = effective_status
+            job["status"] = status
+            job["completed_at"] = utc_now_iso()
+            job["progress"] = status
             job["result_path"] = str(result_path)
             job["result_chars"] = len(result_text)
             if saved_images:
@@ -629,25 +701,41 @@ class JobStore:
                 job["actual_model_tier"] = actual_model_tier
             if warnings:
                 job["warnings"] = list(warnings)
-            if error and effective_status != "cancelled":
+            if error:
                 job["error"] = error
             if diagnostics:
                 job["diagnostics"] = diagnostics
 
             self._persist_locked(job)
-
-            if job.get("output_dir"):
-                self._export_to_output_dir(job_dir, job)
-                self._persist_locked(job)
-
-            self._runtime.pop(job_id, None)
+            self._jobs[job_id] = job
+            self._release_locked(job_id)
             self._cond.notify_all()
+            if job.get("output_dir") and status == "succeeded":
+                return self.export_job(job_id)
+            return dict(job)
+
+    def export_job(self, job_id: str, output_dir: str | None = None) -> dict[str, Any]:
+        with self._lock:
+            job = dict(self._jobs[job_id])
+            if job["status"] != "succeeded":
+                raise ValueError("Only a successful job can be exported")
+            if output_dir:
+                job["output_dir"] = str(Path(output_dir).expanduser().resolve())
+            if not job.get("output_dir"):
+                raise ValueError("Specify an output directory")
+            job.update(export_status="succeeded", exported_dir=job["output_dir"], export_error=None)
+            try:
+                self._export_to_output_dir(self._job_dir(job_id), job)
+            except (OSError, ValueError, shutil.Error) as exc:
+                job.update(export_status="failed", exported_dir=None, export_error=str(exc))
+            self._persist_locked(job)
+            self._jobs[job_id] = job
             return dict(job)
 
     def _export_to_output_dir(self, job_dir: Path, job: dict[str, Any]) -> None:
         target_dir = Path(job["output_dir"])
         target_dir.mkdir(parents=True, exist_ok=True)
-        for name in ("prompt.md", "result.md", "meta.json"):
+        for name in ("prompt.md", "result.md"):
             src = job_dir / name
             if src.exists():
                 shutil.copy2(src, target_dir / name)
@@ -659,7 +747,7 @@ class JobStore:
                 for item in src_sub.iterdir():
                     if item.is_file():
                         shutil.copy2(item, dst_sub / item.name)
-        job["exported_dir"] = str(target_dir)
+        _atomic_write_json(target_dir / "meta.json", job)
 
     def cancel_job(self, job_id: str, reason: str | None = None) -> dict[str, Any]:
         with self._lock:
@@ -670,6 +758,7 @@ class JobStore:
             if job["status"] in TERMINAL_STATUSES:
                 return dict(job)
             job["status"] = "cancelled"
+            self._release_locked(job_id)
             job["progress"] = "cancelled"
             job["error"] = reason or "Cancelled by user."
             job["completed_at"] = utc_now_iso()
@@ -763,7 +852,7 @@ class BridgeClient:
         if conversation_url:
             payload["conversation_url"] = conversation_url
         if output_dir:
-            payload["output_dir"] = output_dir
+            payload["output_dir"] = str(Path(output_dir).expanduser().resolve())
         if timeout_sec is not None:
             payload["timeout_sec"] = int(timeout_sec)
         if metadata:
@@ -802,6 +891,10 @@ class BridgeClient:
     def list_jobs(self, limit: int = 20) -> list[dict[str, Any]]:
         res = self._request("GET", f"/api/jobs?limit={int(limit)}", timeout=10.0)
         return res.get("jobs", [])
+
+    def export_job(self, job_id: str, output_dir: str | None = None) -> dict[str, Any]:
+        body = {"output_dir": str(Path(output_dir).expanduser().resolve())} if output_dir else {}
+        return self._request("POST", f"/api/jobs/{urllib.parse.quote(job_id)}/export", body=body)
 
     def cancel_job(self, job_id: str, reason: str | None = None) -> dict[str, Any]:
         body = {"reason": reason} if reason else {}

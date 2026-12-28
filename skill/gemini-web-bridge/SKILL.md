@@ -64,11 +64,14 @@ Optional flags:
 Parse the JSON returned by `bridge_cli.py`:
 - **`status == "succeeded"`**:
   - Read `result_path`.
+  - If `export_status` is `failed`, inspect `export_error` and retry only the export via `python <BRIDGE_DIR>/bridge_cli.py --json export <job_id> --output-dir <dir>`.
   - If `images` is non-empty, report their paths or integrate them as requested.
   - Save `conversation_url` if the user may want follow-up turns in the same Gemini thread.
 - **`status == "blocked_user_action"`**:
+  - The extension pauses intake until the user resolves the prompt and resumes from the popup.
   - **Stop immediately.** Inform the user of the `error` (e.g., Google login expired or CAPTCHA/human verification required) and ask them to resolve it manually in Chrome. Never attempt to bypass authentication or CAPTCHAs.
-- **`status == "failed"` or `"timeout"`**:
+- **`status == "failed"`, `"cancelled"` or `"timeout"`**:
+  - A `submit --wait` deadline cancels unfinished work. Check the existing conversation before resubmitting.
   - Inspect `jobs/<job_id>/meta.json` (`warnings` and `diagnostics`). If a Gemini UI selector changed, update `<BRIDGE_DIR>/extension/selectors.js`.
 
 ## MCP Alternative

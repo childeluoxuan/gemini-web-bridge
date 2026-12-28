@@ -15,22 +15,8 @@ if (-not $python) {
 }
 
 if ($Background) {
-    $logOut = Join-Path $Root "bridge_server.out.log"
-    $logErr = Join-Path $Root "bridge_server.err.log"
-    $proc = Start-Process -FilePath $python `
-        -ArgumentList "`"$ServerScript`" --host 127.0.0.1 --port $Port" `
-        -WorkingDirectory $Root `
-        -WindowStyle Hidden `
-        -RedirectStandardOutput $logOut `
-        -RedirectStandardError $logErr `
-        -PassThru
-    Start-Sleep -Milliseconds 600
-    Write-Host "Gemini Web Bridge started in background (PID: $($proc.Id)) on http://127.0.0.1:$Port" -ForegroundColor Green
-    if (Test-Path $TokenFile) {
-        Write-Host "Token file: $TokenFile" -ForegroundColor Cyan
-        Write-Host "Run 'python bridge_cli.py token' to display the token for the Chrome extension popup."
-    }
-    exit 0
+    & $python $ServerScript --host 127.0.0.1 --port $Port --background
+    exit $LASTEXITCODE
 }
 
 Write-Host "Starting Gemini Web Bridge on http://127.0.0.1:$Port (Ctrl+C to stop)..." -ForegroundColor Green

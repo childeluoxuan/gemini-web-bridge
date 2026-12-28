@@ -6,6 +6,19 @@
 
   const S = () => globalThis.GEMINI_BRIDGE_SELECTORS;
   let activeAbort = false;
+  let activeJobId = null;
+
+  async function checkAllowed(jobId) {
+    if (activeAbort || jobId !== activeJobId) throw new Error("Job stopped");
+    const blocked = detectBlockedReason();
+    if (blocked) throw new Error(blocked);
+    const ack = await chrome.runtime.sendMessage({ type: "CHECK_JOB", jobId });
+    if (ack?.error) throw new Error(ack.error);
+    if (activeAbort || !ack?.allowed || jobId !== activeJobId) {
+      activeAbort = true;
+      throw new Error("Job stopped");
+    }
+  }
 
   function sleep(ms) {
     return new Promise((resolve) => setTimeout(resolve, ms));
@@ -115,6 +128,7 @@
   async function waitForPageReady(timeoutMs = 20000) {
     const start = Date.now();
     while (Date.now() - start < timeoutMs) {
+      if (activeAbort) throw new Error("Job stopped");
       const blocked = detectBlockedReason();
       if (blocked) return { ready: false, blocked };
       const composer = queryFirst(S().composer);
@@ -381,7 +395,11 @@
     return { inlineImages, remainingUrls };
   }
 
-  function extractLatestResponse(containers, beforeImgUrls = new Set()) {
+  function extractLatestResponse(containers, before = null) {
+    // Continuations must have a new turn. Never merge history or unrelated page images.
+    if (before && (containers.length <= before.nodes.size || before.nodes.has(containers.at(-1)))) {
+      return { markdown: "", imageUrls: [] };
+    }
     let markdown = "";
     let latest = null;
     if (containers.length) {
@@ -398,11 +416,45 @@
       markdown = extractMarkdown(body);
     }
 
-    // Collect newly appeared high-res images anywhere in the page (handles Shadow DOM & image cards)
-    const pageUrls = collectLargeImageUrls(document).filter((u) => !beforeImgUrls.has(u));
-    const latestUrls = latest ? collectLargeImageUrls(latest) : [];
-    const merged = Array.from(new Set([...pageUrls, ...latestUrls]));
-    return { markdown, imageUrls: merged };
+    const scopedUrls = before ? collectLargeImageUrls(latest) :
+      [...new Set(containers.flatMap(node => collectLargeImageUrls(node)))];
+    let imageUrls = scopedUrls.filter(url => !before?.images.has(url));
+    if (before && !imageUrls.length) {
+      // Gemini 2026 sometimes renders generated image cards as siblings outside `latest`.
+      // Because we already verified a new turn exists and exclude `before.images`, page-level
+      // diffing captures the new image without leaking historical turns.
+      imageUrls = collectLargeImageUrls(document).filter(url => !before.images.has(url));
+    }
+    if (before && !imageUrls.length && before.lastText === markdown &&
+        !containers.some(node => before.nodes.has(node))) {
+      // History was entirely re-rendered. A larger count can mean older turns loaded.
+      return { markdown: "", imageUrls: [] };
+    }
+    return { markdown, imageUrls };
+  }
+
+  async function snapshotConversation(job) {
+    // The composer can appear before the history during client-side navigation.
+    const deadline = Date.now() + 12000;
+    let signature = null;
+    let since = 0;
+    while (true) {
+      if (activeAbort) throw new Error("Job stopped");
+      const nodes = getResponseContainers();
+      const images = collectLargeImageUrls(document);
+      const snapshot = { nodes: new Set(nodes), images: new Set(images),
+        lastText: nodes.length ? extractLatestResponse([nodes.at(-1)]).markdown : "" };
+      if (!job.conversation_url) return snapshot;
+      const sig = JSON.stringify([nodes.length, nodes.at(-1)?.innerText, images]);
+      if (!nodes.length || isGenerating() || signature !== sig) {
+        signature = sig;
+        since = Date.now();
+      } else if (Date.now() - since >= 1200) {
+        return snapshot;
+      }
+      if (Date.now() >= deadline) throw new Error("Could not verify loaded conversation history.");
+      await sleep(300);
+    }
   }
 
   function readCurrentModelTier() {
@@ -523,10 +575,40 @@
     });
   }
 
+  function isInsideExcludedAttachmentArea(el) {
+    if (!el || !el.closest) return false;
+    return Boolean(
+      el.closest(
+        'bard-sidenav, side-navigation-v2, nav, model-response, user-query, [data-message-author-role="model"], [data-message-author-role="user"]'
+      )
+    );
+  }
+
+  function getAttachmentChipButtons() {
+    const extPattern =
+      S().attachmentChipFilenamePattern ||
+      /\.(png|jpe?g|webp|gif|bmp|avif|heic|pdf|txt|md)(\s|$)/i;
+    const chips = new Set();
+    for (const el of deepQueryAll('button, [role="button"]')) {
+      if (!isVisible(el) || isInsideExcludedAttachmentArea(el)) continue;
+      const text = (
+        (el.innerText || el.textContent || "") +
+        " " +
+        (el.getAttribute("aria-label") || "")
+      ).trim();
+      if (!text || text.length > 160) continue;
+      if (extPattern.test(text)) {
+        chips.add(el);
+      }
+    }
+    return [...chips];
+  }
+
   function countAttachmentPreviews() {
     const previewNodes = new Set();
     for (const sel of S().attachmentPreviewContainers || []) {
       for (const el of deepQueryAll(sel)) {
+        if (isInsideExcludedAttachmentArea(el)) continue;
         const style = window.getComputedStyle(el);
         if (style.display !== "none" && style.visibility !== "hidden") {
           previewNodes.add(el);
@@ -536,16 +618,25 @@
     const removeBtns = new Set();
     for (const sel of S().attachmentRemoveButtons || []) {
       for (const el of deepQueryAll(sel)) {
-        if (isVisible(el)) removeBtns.add(el);
+        if (isVisible(el) && !isInsideExcludedAttachmentArea(el)) removeBtns.add(el);
       }
     }
-    return Math.max(previewNodes.size, removeBtns.size);
+    // A preview card and its nested thumbnail represent the same file.
+    const cards = [...previewNodes].filter(node => {
+      for (let p = node.parentElement || node.getRootNode?.().host; p;
+           p = p.parentElement || p.getRootNode?.().host) {
+        if (previewNodes.has(p)) return false;
+      }
+      return true;
+    });
+    const chipButtons = getAttachmentChipButtons();
+    return Math.max(cards.length, chipButtons.length) || removeBtns.size;
   }
 
   function isAttachmentUploading() {
     for (const sel of S().attachmentUploadingIndicators || []) {
       for (const el of deepQueryAll(sel)) {
-        if (isVisible(el)) return true;
+        if (isVisible(el) && !isInsideExcludedAttachmentArea(el)) return true;
       }
     }
     return false;
@@ -598,7 +689,10 @@
       const curCount = countAttachmentPreviews();
       const newCount = Math.max(0, curCount - beforeCount);
       const uploading = isAttachmentUploading();
-      if (newCount >= expectedNewCount && !uploading) {
+      if (newCount > expectedNewCount) {
+        return { ok: false, reason: "duplicate_preview", detectedNew: newCount, stillUploading: uploading };
+      }
+      if (newCount === expectedNewCount && !uploading) {
         if (newCount === lastCount) {
           if (stableSince === 0) stableSince = Date.now();
           if (Date.now() - stableSince >= 1200) {
@@ -634,78 +728,45 @@
     composer.focus();
     await sleep(150);
 
-    // Strategy 1: Paste files one-by-one into composer (most reliable on Quill/ProseMirror without native OS dialog)
-    try {
-      for (const f of files) {
-        dispatchPasteFiles(composer, [f]);
-        await sleep(450);
-      }
-      attempts.push({ strategy: "paste_single", after_count: countAttachmentPreviews() - beforeCount });
-    } catch (err) {
-      attempts.push({ strategy: "paste_single", error: String(err) });
-    }
-
-    await sleep(900);
-    let currentNew = Math.max(0, countAttachmentPreviews() - beforeCount);
-
-    // Strategy 2: Drag & Drop remaining files onto composer / input-area dropzone
-    if (currentNew < expectedCount) {
-      const remaining = files.slice(currentNew);
-      const dropTarget = queryFirst(S().composerDropTargets) || composer.parentElement || composer;
-      try {
-        dispatchDropFiles(dropTarget, remaining);
-        await sleep(1200);
-        currentNew = Math.max(0, countAttachmentPreviews() - beforeCount);
-        attempts.push({ strategy: "drag_drop", after_count: currentNew });
-      } catch (err) {
-        attempts.push({ strategy: "drag_drop", error: String(err) });
-      }
-    }
-
-    // Strategy 3: Existing input[type="file"] in DOM (if present)
-    if (currentNew < expectedCount) {
-      const remaining = files.slice(currentNew);
-      try {
-        const usedInput = injectIntoFileInput(remaining);
-        if (usedInput) {
-          await sleep(1200);
-          currentNew = Math.max(0, countAttachmentPreviews() - beforeCount);
+    const strategies = [
+      ["paste", file => dispatchPasteFiles(composer, [file])],
+      ["drag_drop", file => dispatchDropFiles(queryFirst(S().composerDropTargets) || composer, [file])],
+      ["file_input", file => injectIntoFileInput([file])]
+    ];
+    // Never advance to the next file until exactly one new preview is ready.
+    for (const [index, file] of files.entries()) {
+      const baseline = beforeCount + index;
+      let verified = false;
+      for (const [strategy, send] of strategies) {
+        await checkAllowed(jobId);
+        if (countAttachmentPreviews() !== baseline || isAttachmentUploading()) break;
+        const attempt = { index, strategy };
+        attempts.push(attempt);
+        try {
+          if (send(file) === false) continue;
+        } catch (err) {
+          attempt.error = String(err);
         }
-        attempts.push({ strategy: "file_input", used_input: usedInput, after_count: currentNew });
-      } catch (err) {
-        attempts.push({ strategy: "file_input", error: String(err) });
-      }
-    }
-
-    const waitRes = await waitForAttachmentsUploaded(expectedCount, beforeCount, 35000);
-    if (!waitRes.ok) {
-      const reasonMsg =
-        waitRes.reason === "still_uploading_timeout"
-          ? `Attachment upload timed out while files were still uploading (${waitRes.detectedNew}/${expectedCount} ready).`
-          : `Failed to verify uploaded attachment previews (${waitRes.detectedNew}/${expectedCount} detected). Aborted before sending so reference images are not silently omitted.`;
-      warnings.push(reasonMsg);
-      return {
-        ok: false,
-        error: reasonMsg,
-        details: {
-          expected_count: expectedCount,
-          before_preview_count: beforeCount,
-          detected_new_previews: waitRes.detectedNew,
-          still_uploading: waitRes.stillUploading,
-          file_inputs_found: deepQueryAll('input[type="file"]').length,
-          attempts
+        let result = await waitForAttachmentsUploaded(1, baseline, 5000);
+        if (!result.ok && result.reason !== "aborted" &&
+            result.detectedNew <= 1 && (result.stillUploading || result.detectedNew)) {
+          result = await waitForAttachmentsUploaded(1, baseline, 35000);
         }
-      };
-    }
-
-    return {
-      ok: true,
-      details: {
-        expected_count: expectedCount,
-        detected_new_previews: waitRes.detectedNew,
-        attempts
+        attempt.detected = result.detectedNew;
+        if (result.stillUploading) attempt.still_uploading = true;
+        if (result.ok) {
+          verified = true;
+          break;
+        }
+        if (result.detectedNew || result.stillUploading || activeAbort) break;
       }
-    };
+      if (!verified) {
+        const error = "Could not verify a single upload of attachment #" + (index + 1);
+        warnings.push(error);
+        return { ok: false, error, details: { expected_count: expectedCount, attempts } };
+      }
+    }
+    return { ok: true, expectedPreviews: beforeCount + expectedCount };
   }
 
   async function injectPrompt(composer, promptText) {
@@ -785,7 +846,6 @@
   }
 
   async function runJob(job) {
-    activeAbort = false;
     const warnings = [];
     const jobId = job.job_id;
     const mode = job.mode || "text";
@@ -818,11 +878,14 @@
       reportProgress(jobId, "fetching_existing_conversation");
       await sleep(2500);
       const containers = getResponseContainers();
-      const extracted = extractLatestResponse(containers, new Set());
+      const extracted = extractLatestResponse(containers);
       if (!extracted.markdown && extracted.imageUrls.length === 0) {
         await sleep(3000);
       }
-      const finalExtracted = extractLatestResponse(getResponseContainers(), new Set());
+      const finalExtracted = extractLatestResponse(getResponseContainers());
+      if (!finalExtracted.markdown.trim() && !finalExtracted.imageUrls.length) {
+        throw new Error("No existing response or images found.");
+      }
       const resolved = await resolveInlineImages(finalExtracted.imageUrls);
       return {
         status: "succeeded",
@@ -836,16 +899,18 @@
       };
     }
 
+    await checkAllowed(jobId);
     reportProgress(jobId, "configuring_model_and_mode");
     const actualModelTier = await trySelectModelTier(job.model_tier, warnings);
     await tryActivateMode(mode, warnings);
 
-    const beforeCount = getResponseContainers().length;
+    let expectedPreviews = null;
     const composer = queryFirst(S().composer) || ready.composer;
 
     const attachmentPayloads = Array.isArray(job.attachment_payloads) ? job.attachment_payloads : [];
     if (attachmentPayloads.length > 0) {
       const attRes = await attachFiles(composer, attachmentPayloads, warnings, jobId);
+      expectedPreviews = attRes.expectedPreviews;
       if (!attRes.ok) {
         const diag = collectDiagnostics();
         diag.attachment_upload = attRes.details;
@@ -860,10 +925,17 @@
       }
     }
 
-    const beforeImgUrls = new Set(collectLargeImageUrls(document));
+    const before = await snapshotConversation(job);
+    const beforeCount = before.nodes.size;
+    await checkAllowed(jobId);
 
     reportProgress(jobId, "submitting_prompt");
     await injectPrompt(composer, job.prompt || "");
+    await checkAllowed(jobId);
+    if (expectedPreviews != null &&
+        (countAttachmentPreviews() !== expectedPreviews || isAttachmentUploading())) {
+      throw new Error("Attachment previews changed before submission.");
+    }
     await clickSend(composer);
     await sleep(800);
 
@@ -913,6 +985,7 @@
         if (mode === "deep_research" && !clickedDeepResearchStart) {
           const startBtn = findClickableByKeywords(S().deepResearchStartKeywords);
           if (startBtn) {
+            await checkAllowed(jobId);
             startBtn.click();
             clickedDeepResearchStart = true;
             stableSince = 0;
@@ -924,15 +997,15 @@
 
         const containers = getResponseContainers();
         const generating = isGenerating();
-        const extracted = extractLatestResponse(containers, beforeImgUrls);
-        const hasNewResponse = containers.length > beforeCount || extracted.imageUrls.length > 0;
+        const extracted = extractLatestResponse(containers, before);
+        const hasNewResponse = Boolean(extracted.markdown || extracted.imageUrls.length);
 
         if (hasNewResponse) {
           const isEchoOfPrompt =
             extracted.imageUrls.length === 0 &&
             extracted.markdown.trim() === promptNormalized;
           const hasPayload = !isEchoOfPrompt && (extracted.markdown.length > 0 || extracted.imageUrls.length > 0);
-          const sig = `${extracted.markdown.length}:${extracted.imageUrls.length}:${extracted.markdown.slice(-80)}`;
+          const sig = JSON.stringify([extracted.markdown, extracted.imageUrls]);
 
           if (!generating && hasPayload) {
             if (sig === lastSignature) {
@@ -947,7 +1020,8 @@
                 }
                 const resolved = await resolveInlineImages(extracted.imageUrls);
                 return {
-                  status: "succeeded",
+                  status: mode === "image" && !extracted.imageUrls.length ? "failed" : "succeeded",
+                  error: mode === "image" && !extracted.imageUrls.length ? "No generated image found." : null,
                   result_markdown: extracted.markdown,
                   inline_images: resolved.inlineImages,
                   image_urls: resolved.remainingUrls,
@@ -985,7 +1059,7 @@
 
     // Timeout: return partial result if available
     const containers = getResponseContainers();
-    const partial = extractLatestResponse(containers, beforeImgUrls);
+    const partial = extractLatestResponse(containers, before);
     return {
       status: "timeout",
       error: `Timed out after ${job.timeout_sec || 180}s waiting for Gemini response.`,
@@ -1005,6 +1079,10 @@
       return false;
     }
     if (msg.type === "STOP_GENERATION") {
+      if (!activeJobId || msg.jobId !== activeJobId) {
+        sendResponse({ ok: false });
+        return false;
+      }
       activeAbort = true;
       const stop = queryFirst(S().stopButton);
       if (stop) stop.click();
@@ -1012,16 +1090,24 @@
       return false;
     }
     if (msg.type === "RUN_JOB") {
+      if (activeJobId) {
+        sendResponse({ status: "failed", error: "Worker already running a job" });
+        return false;
+      }
+      activeJobId = msg.job.job_id;
+      activeAbort = false;
       runJob(msg.job)
-        .then((res) => sendResponse(res))
-        .catch((err) =>
-          sendResponse({
-            status: "failed",
-            error: String(err && err.message ? err.message : err),
-            conversation_url: location.href,
-            diagnostics: collectDiagnostics()
-          })
-        );
+        .catch(err => {
+          const blocked = detectBlockedReason();
+          return {
+            status: blocked ? "blocked_user_action" : "failed", error: blocked || String(err.message || err),
+            conversation_url: location.href, diagnostics: collectDiagnostics()
+          };
+        })
+        .then(res => {
+          activeJobId = null;
+          sendResponse(activeAbort ? { status: "cancelled", error: "Job stopped" } : res);
+        });
       return true; // keep channel open for async response
     }
     return false;

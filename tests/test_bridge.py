@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -16,7 +17,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from bridge_core import BridgeClient  # noqa: E402
+from bridge_core import VERSION, BridgeClient  # noqa: E402
 from bridge_server import create_server  # noqa: E402
 
 # Valid 1x1 PNG pixel
@@ -410,6 +411,16 @@ class BridgeIntegrationTests(unittest.TestCase):
             )
             cancelled = json.loads(cancel_call["result"]["content"][0]["text"])
             self.assertEqual(cancelled["status"], "cancelled")
+            submit_schema = tools_resp["result"]["tools"][1]["inputSchema"]
+            self.assertNotIn("prompt", submit_schema.get("required", []))
+            for num, args, expect_error in (
+                (6, {"mode": "fetch", "conversation_url": "https://gemini.google.com/app/demo"}, False),
+                (7, {"mode": "fetch"}, True),
+                (8, {"mode": "text"}, True),
+            ):
+                response = rpc({"jsonrpc": "2.0", "id": num, "method": "tools/call",
+                                "params": {"name": "gemini_web_submit", "arguments": args}})
+                self.assertEqual(response["result"]["isError"], expect_error)
         finally:
             if proc.stdin:
                 proc.stdin.close()
@@ -485,7 +496,8 @@ class BridgeIntegrationTests(unittest.TestCase):
             f"{self.base_url}/api/worker/jobs/{job['job_id']}/complete",
             method="POST",
             headers=self.auth_headers,
-            body={"status": "succeeded", "result_markdown": "Done with refs"},
+            body={"status": "succeeded", "result_markdown": "Done with refs",
+                  "images": [{"mime_type": "image/png", "data_base64": TINY_PNG_B64}]},
         )
         self.assertTrue((export_dir / "attachments" / claimed_atts[0]["filename"]).exists())
         self.assertTrue((export_dir / "attachments" / claimed_atts[1]["filename"]).exists())
@@ -644,10 +656,193 @@ class BridgeIntegrationTests(unittest.TestCase):
                 proc.stderr.close()
             proc.wait(timeout=5)
 
+    def worker_post(self, job_id, action, body, expected=200):
+        code, _, result = http_raw(
+            f"{self.base_url}/api/worker/jobs/{job_id}/{action}", method="POST",
+            headers=self.auth_headers, body=body,
+        )
+        self.assertEqual(code, expected, result)
+        return result
+
+    def claim(self, **options):
+        job = self.client.submit_job("demo", **options)
+        claimed = self.server.store.claim_next_job("test", 0)
+        self.assertEqual(claimed["job_id"], job["job_id"])
+        return job["job_id"]
+
+    def test_terminal_callbacks_cannot_change_files_or_status(self):
+        for terminal in ("succeeded", "failed", "blocked_user_action", "timeout", "cancelled"):
+            with self.subTest(terminal=terminal):
+                target = self.tmp_path / terminal
+                j = self.claim(output_dir=str(target))
+                if terminal == "cancelled":
+                    original = self.client.cancel_job(j)
+                else:
+                    original = self.worker_post(j, "complete", {"status": terminal, "result_markdown": "first"})
+                folder = Path(original["job_dir"])
+                def snapshot():
+                    return {p: p.read_bytes() for root in (folder, target) for p in root.rglob("*") if p.is_file()}
+                before = snapshot()
+                for status in ("failed", "succeeded"):
+                    result = self.worker_post(j, "complete", {
+                        "status": status, "images": [{"data_base64": TINY_PNG_B64}],
+                        "result_markdown": "second",
+                    })
+                    self.assertEqual(original, result)
+                    self.assertEqual(snapshot(), before)
+                self.assertTrue(self.worker_post(j, "heartbeat", {})["should_cancel"])
+                self.assertEqual(target.exists(), terminal == "succeeded")
+
+    def test_completion_itself_checks_deadline(self):
+        j = self.claim(timeout_sec=2)
+        self.server.store._runtime[j]["claimed_mono"] -= 3
+        done = self.worker_post(j, "complete", {"status": "succeeded", "result_markdown": "late"})
+        self.assertEqual(done["status"], "timeout")
+        self.assertIsNone(done["result_path"])
+
+    def test_validate_saved_outputs(self):
+        for mode, text, images, expected in (
+            ("image", "only text", [], "failed"),
+            ("image", "", [{"data_base64": "invalid"}], "failed"),
+            ("image", "", [{"data_base64": "SFRNTA=="}], "failed"),
+            ("image", "", [{"data_base64": TINY_PNG_B64}], "succeeded"),
+            ("text", " ", [], "failed"),
+            ("deep_research", "", [], "failed"),
+            ("fetch", "", [], "failed"),
+            ("fetch", "", [{"data_base64": TINY_PNG_B64}], "succeeded"),
+        ):
+            with self.subTest(mode=mode, text=text, expected=expected):
+                j = self.claim(mode=mode, conversation_url="https://gemini.google.com/app/test")
+                done = self.worker_post(j, "complete", {
+                    "status": "succeeded", "result_markdown": text, "images": images,
+                })
+                self.assertEqual(done["status"], expected)
+                if expected == "failed":
+                    self.assertTrue(done["error"])
+
+    def test_large_image_parts_retry_and_cancel(self):
+        j = self.claim(mode="image")
+        self.worker_post(j, "heartbeat", {})
+        def upload(job, start, data, code=200):
+            return self.worker_post(job, "image-part", {
+                "index": 0, "offset": start, "data_base64": base64.b64encode(data).decode(),
+            }, code)
+        upload(j, 1, b"x", 400)
+        for _ in range(2):
+            self.assertEqual(upload(j, 0, TINY_PNG_BYTES[:10])["offset"], 10)
+        offset = upload(j, 10, TINY_PNG_BYTES[10:])["offset"]
+        done = self.worker_post(j, "complete", {
+            "status": "succeeded", "images": [{"staged_bytes": offset}],
+        })
+        self.assertEqual(Path(done["images"][0]["path"]).read_bytes(), TINY_PNG_BYTES)
+        self.assertNotIn(j, self.server.store._staged)
+        j = self.claim(mode="image")
+        self.worker_post(j, "heartbeat", {})
+        upload(j, 0, TINY_PNG_BYTES)
+        self.client.cancel_job(j)
+        self.assertNotIn(j, self.server.store._staged)
+        upload(j, 0, TINY_PNG_BYTES, 400)
+
+    def cli(self, *args):
+        return subprocess.run(
+            [sys.executable, str(ROOT / "bridge_cli.py"), "--url", self.base_url,
+             "--token-file", str(self.token_file), "--json", *args],
+            cwd=self.tmp_path, capture_output=True, encoding="utf-8", timeout=10,
+        )
+
+    def test_export_failure_and_cli_retry(self):
+        invalid = self.tmp_path / "file"
+        invalid.write_text("keep", encoding="utf-8")
+        j = self.claim(output_dir=str(invalid))
+        done = self.worker_post(j, "complete", {"status": "succeeded", "result_markdown": "saved"})
+        self.assertEqual(done["status"], "succeeded")
+        self.assertEqual(done["export_status"], "failed")
+        self.assertTrue(done["export_error"])
+        self.assertEqual(invalid.read_text(), "keep")
+        self.assertEqual(Path(done["result_path"]).read_text(), "saved")
+        self.assertEqual(self.cli("export", j).returncode, 1)
+        exported = self.cli("export", j, "--output-dir", "recovered")
+        self.assertEqual(exported.returncode, 0, exported.stderr)
+        self.assertEqual(json.loads(exported.stdout)["export_status"], "succeeded")
+        directory = self.tmp_path / "recovered"
+        self.assertEqual((directory / "result.md").read_text(), "saved")
+        self.assertEqual(json.loads((directory / "meta.json").read_text(encoding="utf-8")), self.client.get_job(j))
+        self.assertEqual(len(self.client.list_jobs()), 1)
+
+    def test_cli_wait_cancels_queued_and_resolves_output_from_caller(self):
+        proc = self.cli("submit", "--prompt", "test", "--output-dir", "out", "--wait", "--timeout", "1")
+        self.assertEqual(proc.returncode, 3, proc.stderr)
+        job = self.client.get_job(json.loads(proc.stdout)["job_id"])
+        self.assertEqual(job["status"], "cancelled")
+        self.assertEqual(Path(job["output_dir"]), self.tmp_path.resolve() / "out")
+        self.assertIsNone(self.server.store.claim_next_job("mock", 0))
+
+    def test_pause_requeue_preserves_order_and_running_job(self):
+        j = self.claim()
+        self.client.submit_job("second")
+        self.worker_post(j, "requeue", {})
+        self.assertEqual(self.client.get_job(j)["status"], "queued")
+        self.assertEqual(self.server.store.claim_next_job("mock", 0)["job_id"], j)
+        self.worker_post(j, "heartbeat", {})
+        self.worker_post(j, "requeue", {})
+        self.assertEqual(self.client.get_job(j)["status"], "running")
+
+    def test_second_instance_cannot_recover_live_jobs(self):
+        j = self.claim()
+        self.worker_post(j, "heartbeat", {})
+        meta = self.jobs_dir / j / "meta.json"
+        before = meta.read_bytes()
+        for port in (0, self.port):
+            with self.assertRaises((RuntimeError, OSError)):
+                with create_server(port=port, jobs_dir=self.jobs_dir, token_file=self.token_file):
+                    self.fail("Duplicate server started")
+            self.assertEqual(meta.read_bytes(), before)
+
+    def test_background_launcher_releases_capture_handles_and_rejects_duplicate(self):
+        root = self.tmp_path / "separate bridge"
+        root.mkdir()
+        for name in ("bridge_core.py", "bridge_server.py"):
+            shutil.copy2(ROOT / name, root / name)
+        command = [sys.executable, str(root / "bridge_server.py")]
+        launch = [*command, "--background", "--port", "0"]
+        marker = root / "jobs" / ".bridge.instance"
+        try:
+            subprocess.run(launch, capture_output=True, timeout=10, check=True)
+            owner = marker.read_text()
+            duplicate = subprocess.run(launch, capture_output=True, timeout=10)
+            self.assertNotEqual(duplicate.returncode, 0)
+            self.assertEqual(marker.read_text(), owner)
+        finally:
+            subprocess.run([*command, "--stop"], capture_output=True, timeout=10, check=True)
+        self.assertFalse(marker.exists())
+
+    def test_stop_scoped_to_own_directory(self):
+        other = self.tmp_path / "other"
+        args = [sys.executable, str(ROOT / "bridge_server.py"), "--port", "0",
+                "--jobs-dir", str(other), "--token-file", str(self.tmp_path / "other.token")]
+        proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        try:
+            for _ in range(100):
+                if (other / ".bridge.instance").exists():
+                    break
+                time.sleep(0.03)
+            self.assertTrue((other / ".bridge.instance").exists())
+            subprocess.run([*args, "--stop"], check=True, timeout=8, capture_output=True)
+            self.assertEqual(proc.wait(timeout=5), 0)
+            self.assertFalse((other / ".bridge.instance").exists())
+            self.assertTrue(self.client.health()["ok"])
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=5)
+            proc.stderr.close()
+
     def test_extension_manifest_and_files(self) -> None:
         ext_dir = ROOT / "extension"
         manifest = json.loads((ext_dir / "manifest.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["manifest_version"], 3)
+        self.assertEqual(manifest["version"], VERSION)
+        self.assertEqual(self.client.health()["version"], VERSION)
         self.assertIn("https://gemini.google.com/*", manifest["host_permissions"])
         self.assertIn("https://*.googleusercontent.com/*", manifest["host_permissions"])
         self.assertIn("http://127.0.0.1/*", manifest["host_permissions"])

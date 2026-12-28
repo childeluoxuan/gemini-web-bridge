@@ -28,19 +28,19 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "gemini_web_submit",
         "description": (
-            "Dispatch a text, image, or deep_research job to the user's logged-in Chrome Gemini Web tab. "
+            "Dispatch text, image, deep_research or fetch an existing Gemini conversation. "
             "Wait time per MCP call is capped at 45s to avoid tool timeouts; for long jobs, prefer wait_sec=0 "
             "or use the zero-token CLI background wait."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "prompt": {"type": "string", "description": "Prompt text to send to Gemini Web."},
+                "prompt": {"type": "string", "description": "Required except for fetch."},
                 "mode": {
                     "type": "string",
                     "enum": list(VALID_MODES),
                     "default": "text",
-                    "description": "Task mode: text, image, or deep_research.",
+                    "description": "Task mode: text, image, deep_research or fetch (requires conversation_url).",
                 },
                 "model_tier": {
                     "type": "string",
@@ -69,7 +69,9 @@ TOOLS: list[dict[str, Any]] = [
                     "description": "Optional short wait in seconds (0..45) before returning.",
                 },
             },
-            "required": ["prompt"],
+            "if": {"properties": {"mode": {"const": "fetch"}}, "required": ["mode"]},
+            "then": {"required": ["conversation_url"]},
+            "else": {"required": ["prompt"]},
             "additionalProperties": False,
         },
     },
@@ -149,6 +151,8 @@ def _compact(job: dict[str, Any]) -> dict[str, Any]:
         "job_dir": job.get("job_dir"),
         "result_path": job.get("result_path"),
         "exported_dir": job.get("exported_dir"),
+        "export_status": job.get("export_status"),
+        "export_error": job.get("export_error"),
         "result_chars": job.get("result_chars", 0),
         "attachments": [att.get("path") for att in (job.get("attachments") or [])],
         "images": [img.get("path") for img in (job.get("images") or [])],
@@ -164,7 +168,7 @@ def _handle_tool_call(client: BridgeClient, name: str, args: dict[str, Any]) -> 
 
         if name == "gemini_web_submit":
             job = client.submit_job(
-                prompt=args["prompt"],
+                prompt=args.get("prompt", ""),
                 mode=args.get("mode", "text"),
                 model_tier=args.get("model_tier"),
                 conversation_url=args.get("conversation_url"),

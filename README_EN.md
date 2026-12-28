@@ -1,4 +1,4 @@
-# Gemini Web Bridge
+# Gemini Web Bridge v1.2.0
 
 > A zero-dependency local bridge that dispatches heavy text drafting, Deep Research, reference-image prompts, and image generation to your logged-in `gemini.google.com` Chrome tab, persisting Markdown and full-resolution images to disk.
 
@@ -37,6 +37,10 @@ python bridge_cli.py token
 ```
 Click the **Gemini Web Bridge** icon in Chrome, paste the token, click **Save**, and click **Test Connection**.
 
+### Upgrading from v1.1
+
+Finish outstanding work and stop the old server in its original terminal before starting the new one. Reload the extension in `chrome://extensions`. Existing tokens and jobs are reusable. One server owns each jobs directory. Stop scripts only signal that directory's v1.2 instance. For a custom directory use `python bridge_server.py --jobs-dir <dir> --stop`.
+
 ## Usage
 
 ```bash
@@ -55,7 +59,17 @@ python bridge_cli.py --json submit --mode deep_research --prompt "Compare local 
 
 # Zero-quota fetch from an existing conversation URL
 python bridge_cli.py --json submit --mode fetch --conversation-url "https://gemini.google.com/app/xxxxxxxx" --wait
+
+# Retry export without sending a new prompt
+python bridge_cli.py --json export <job_id> --output-dir ./recovered
 ```
+
+### Reliability and recovery
+
+- `submit --wait` cancels the submission if still unfinished at the wait deadline. With an explicit `--timeout`, the same limit applies to waiting and to execution after claim. Otherwise the wait budget includes 30 extra seconds. Standalone `wait` only observes. Cancelling cannot retract messages already sent.
+- Text and research require a nonempty answer, image generation requires a saved image, and fetch requires text or images. Terminal results are immutable. Check `export_status` and `export_error` separately. Relative output paths use the client working directory. Use separate directories to avoid overwriting files. Retry with `export <job_id>` to reuse the previous directory.
+- Continuations require identifiable history. Attachments are confirmed one at a time. Large image completions use staged chunks with a 256 MiB aggregate limit. Login challenges and unacknowledged completions pause polling. Open the worker tab to inspect it, save any unconfirmed result, and resume manually. Pausing intake leaves active work running.
+- MCP `gemini_web_submit` accepts `mode=fetch` with only a conversation URL. Other modes require a prompt.
 
 ## MCP Configuration (Optional)
 
@@ -74,6 +88,8 @@ python bridge_cli.py --json submit --mode fetch --conversation-url "https://gemi
 
 ```bash
 python -m unittest discover -s tests -v
+# Development only, Node.js 22, no npm dependencies
+node --test tests/extension.test.js
 ```
 
 All `gemini.google.com` DOM selectors live in [`extension/selectors.js`](extension/selectors.js). See [CONTRIBUTING.md](CONTRIBUTING.md) for selector maintenance guidelines.

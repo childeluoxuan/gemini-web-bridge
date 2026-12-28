@@ -9,7 +9,10 @@ Run the full test suite before opening a PR:
 ```bash
 python -m py_compile bridge_core.py bridge_server.py bridge_cli.py bridge_mcp.py tests/test_bridge.py
 python -m unittest discover -s tests -v
+node --test tests/extension.test.js
 ```
+
+The extension tests use Node.js 22 built-ins with a simulated Chrome runtime and DOM. No external packages or live Gemini account are needed.
 
 ## Updating Gemini Web DOM Selectors
 

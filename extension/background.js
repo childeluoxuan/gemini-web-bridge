@@ -5,6 +5,7 @@ const KEEPALIVE_ALARM = "gemini-bridge-keepalive";
 
 let pollLoopRunning = false;
 let currentJob = null;
+let checkCurrentJob = null;
 let currentProgress = "";
 let currentConversationUrl = "";
 let connectionState = "disconnected"; // disconnected | idle | busy | paused | blocked | auth_error
@@ -20,12 +21,14 @@ async function getConfig() {
     serverUrl: DEFAULT_SERVER_URL,
     token: "",
     paused: false,
+    blockedReason: "",
     workerTabId: null
   });
   return {
     serverUrl: (data.serverUrl || DEFAULT_SERVER_URL).replace(/\/+$/, ""),
     token: (data.token || "").trim(),
     paused: Boolean(data.paused),
+    blockedReason: data.blockedReason || "",
     workerTabId: data.workerTabId
   };
 }
@@ -58,6 +61,10 @@ async function fetchImageAsPayload(url, warnings) {
       return null;
     }
     const mime = (resp.headers.get("content-type") || "image/png").split(";")[0].trim();
+    if (!/^image\/(png|jpeg|jpg|gif|webp)$/i.test(mime)) {
+      warnings.push("Generated image download returned an unsupported content type.");
+      return null;
+    }
     const buf = await resp.arrayBuffer();
     if (!buf.byteLength) return null;
     return {
@@ -200,129 +207,155 @@ async function fetchJobAttachments(cfg, job) {
   return payloads;
 }
 
+async function openWorkerTab() {
+  const cfg = await getConfig();
+  if (cfg.workerTabId != null) {
+    const tab = await chrome.tabs.get(cfg.workerTabId).catch(() => null);
+    if (tab) {
+      await chrome.tabs.update(tab.id, { active: true });
+      await chrome.windows.update(tab.windowId, { focused: true });
+      return tab.id;
+    }
+  }
+  if (currentJob) throw new Error("Worker tab is still opening.");
+  return ensureWorkerTab(GEMINI_APP_URL, true);
+}
+
+async function postCompletion(cfg, path, payload) {
+  // A request can fail after the server commits it. Retry the same data only.
+  let body = payload;
+  let staged = false;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      // An HTTP server can close a large request before Chrome receives the 413.
+      const oversize = !staged && body.images.reduce((n, img) => n + img.data_base64.length, 0) > 44 * 1024 * 1024;
+      const reply = oversize ? { status: 413 } :
+        await apiRequest(cfg, path + "/complete", { method: "POST", body });
+      if (reply.status === 413 && body.images.length && !staged) {
+        const images = [];
+        const size = 4 * 1024 * 1024; // base64 boundaries, 3 MiB decoded
+        for (const [index, image] of body.images.entries()) {
+          const { data_base64, ...meta } = image;
+          let offset = 0;
+          for (let i = 0; i < data_base64.length; i += size) {
+            const part = await apiRequest(cfg, path + "/image-part", {
+              method: "POST",
+              body: { index, offset, data_base64: data_base64.slice(i, i + size) }
+            });
+            if (!part.ok || !(part.json.offset > offset)) {
+              throw new Error("Image transfer failed (HTTP " + part.status + ")");
+            }
+            offset = part.json.offset;
+          }
+          images.push({ ...meta, staged_bytes: offset });
+        }
+        body = { ...body, images };
+        staged = true;
+        attempt = -1;
+        continue;
+      }
+      if (!reply.ok || !reply.json.status || reply.json.job_id !== currentJob.job_id) {
+        throw new Error("Completion not acknowledged (HTTP " + reply.status + ")");
+      }
+      return reply.json;
+    } catch (err) {
+      if (attempt >= 1) throw err;
+      await sleep(500);
+    }
+  }
+}
+
+async function blockPolling(reason) {
+  connectionState = "blocked";
+  lastError = reason;
+  await chrome.storage.local.set({ paused: true, blockedReason: reason });
+}
+
 async function executeJob(cfg, job) {
   currentJob = job;
-  currentProgress = "preparing_worker_tab";
+  currentProgress = "opening_gemini_tab";
   currentConversationUrl = job.conversation_url || "";
   connectionState = "busy";
   lastError = "";
-
-  const targetUrl = job.conversation_url || GEMINI_APP_URL;
+  const path = "/api/worker/jobs/" + encodeURIComponent(job.job_id);
   let tabId = null;
-  let hbTimer = null;
+  let stopped = false;
+  let timer = null;
 
+  async function check() {
+    if (stopped || currentJob !== job) return false;
+    const hb = await apiRequest(cfg, path + "/heartbeat", {
+      method: "POST",
+      body: { worker_id: WORKER_ID, progress: currentProgress,
+        conversation_url: currentConversationUrl || undefined }
+    });
+    if (!hb.ok) throw new Error("Heartbeat failed (HTTP " + hb.status + ")");
+    if (hb.json.should_cancel || hb.json.status !== "running") {
+      stopped = true;
+      if (tabId != null && currentJob === job) {
+        chrome.tabs.sendMessage(tabId, { type: "STOP_GENERATION", jobId: job.job_id }).catch(() => {});
+      }
+    }
+    return !stopped && currentJob === job;
+  }
+  checkCurrentJob = check;
+  let payload;
   try {
-    // Immediate heartbeat to transition claimed -> running
-    await apiRequest(cfg, `/api/worker/jobs/${encodeURIComponent(job.job_id)}/heartbeat`, {
-      method: "POST",
-      body: {
-        worker_id: WORKER_ID,
-        progress: "opening_gemini_tab",
-        conversation_url: targetUrl
+    try {
+      if (!await check()) return;
+      timer = setInterval(() => check().catch(() => {}), 3000);
+      tabId = await ensureWorkerTab(job.conversation_url || GEMINI_APP_URL, false);
+      await sleep(600);
+      if (!await check()) return;
+      await injectContentScripts(tabId);
+      const attachments = await fetchJobAttachments(cfg, job);
+      if (!await check()) return;
+      const res = await chrome.tabs.sendMessage(tabId, {
+        type: "RUN_JOB", job: { ...job, attachment_payloads: attachments }
+      });
+      if (!res || !res.status) throw new Error("Missing content script response");
+      if (res.status === "blocked_user_action") {
+        await blockPolling(res.error || "User action required in Chrome.");
       }
-    });
-
-    tabId = await ensureWorkerTab(targetUrl, false);
-    await sleep(600);
-    await injectContentScripts(tabId);
-
-    // Download local attachments from bridge server BEFORE invoking content script.
-    // Fail fast if any attachment cannot be fetched (never silently omit reference images).
-    let attachmentPayloads = [];
-    if (Array.isArray(job.attachments) && job.attachments.length > 0) {
-      currentProgress = `loading_${job.attachments.length}_attachments`;
-      attachmentPayloads = await fetchJobAttachments(cfg, job);
-    }
-
-    // Periodic heartbeat + cancellation check from bridge server
-    hbTimer = setInterval(async () => {
-      try {
-        const hb = await apiRequest(
-          cfg,
-          `/api/worker/jobs/${encodeURIComponent(job.job_id)}/heartbeat`,
-          {
-            method: "POST",
-            body: {
-              worker_id: WORKER_ID,
-              progress: currentProgress || "running",
-              conversation_url: currentConversationUrl || undefined
-            }
-          }
-        );
-        if (hb.ok && hb.json && hb.json.should_cancel && tabId != null) {
-          chrome.tabs.sendMessage(tabId, { type: "STOP_GENERATION" }).catch(() => {});
-        }
-      } catch (_) {}
-    }, 8000);
-
-    const jobForContent = Object.assign({}, job, { attachment_payloads: attachmentPayloads });
-    const res = await chrome.tabs.sendMessage(tabId, { type: "RUN_JOB", job: jobForContent });
-    const warnings = Array.isArray(res && res.warnings) ? [...res.warnings] : [];
-    const images = Array.isArray(res && res.inline_images) ? [...res.inline_images] : [];
-
-    if (res && Array.isArray(res.image_urls) && res.image_urls.length > 0) {
-      currentProgress = `downloading_${res.image_urls.length}_images`;
-      for (const imgUrl of res.image_urls) {
-        const payload = await fetchImageAsPayload(imgUrl, warnings);
-        if (payload) images.push(payload);
+      const warnings = [...(res.warnings || [])];
+      const images = [...(res.inline_images || [])];
+      for (const url of res.image_urls || []) {
+        if (stopped) return;
+        currentProgress = "downloading_images";
+        const image = await fetchImageAsPayload(url, warnings);
+        if (image) images.push(image);
       }
+      const markdown = res.result_markdown || "";
+      const valid = job.mode === "image" ? images.length > 0 :
+        Boolean(markdown.trim()) || (job.mode === "fetch" && images.length > 0);
+      const empty = res.status === "succeeded" && !valid;
+      payload = {
+        status: empty ? "failed" : res.status,
+        result_markdown: markdown, images, warnings,
+        conversation_url: res.conversation_url || currentConversationUrl || null,
+        actual_model_tier: res.actual_model_tier || null,
+        error: empty ? "No usable result for mode " + job.mode : res.error || null,
+        diagnostics: res.diagnostics || null
+      };
+    } catch (err) {
+      payload = { status: "failed", error: "Extension worker error: " + err.message,
+        images: [], conversation_url: currentConversationUrl || null };
     }
-
-    const finalStatus = (res && res.status) || "failed";
-    if (finalStatus === "blocked_user_action") {
-      connectionState = "blocked";
-      lastError = (res && res.error) || "User action required in Chrome.";
-    }
-
-    await apiRequest(cfg, `/api/worker/jobs/${encodeURIComponent(job.job_id)}/complete`, {
-      method: "POST",
-      body: {
-        status: finalStatus,
-        result_markdown: (res && res.result_markdown) || "",
-        images,
-        conversation_url: (res && res.conversation_url) || currentConversationUrl || null,
-        actual_model_tier: (res && res.actual_model_tier) || null,
-        warnings,
-        error: (res && res.error) || null,
-        diagnostics: (res && res.diagnostics) || null
-      }
-    });
-
+    const saved = await postCompletion(cfg, path, payload);
     lastJobSummary = {
-      job_id: job.job_id,
-      mode: job.mode,
-      status: finalStatus,
-      chars: ((res && res.result_markdown) || "").length,
-      images: images.length,
-      finished_at: new Date().toISOString()
+      job_id: job.job_id, mode: job.mode, status: saved.status,
+      chars: saved.result_chars || 0, images: (saved.images || []).length,
+      error: saved.error || saved.export_error, finished_at: new Date().toISOString()
     };
   } catch (err) {
-    const msg = String(err && err.message ? err.message : err);
-    lastError = msg;
-    try {
-      await apiRequest(cfg, `/api/worker/jobs/${encodeURIComponent(job.job_id)}/complete`, {
-        method: "POST",
-        body: {
-          status: "failed",
-          error: `Extension worker error: ${msg}`,
-          conversation_url: currentConversationUrl || null
-        }
-      });
-    } catch (_) {}
-    lastJobSummary = {
-      job_id: job.job_id,
-      mode: job.mode,
-      status: "failed",
-      error: msg,
-      finished_at: new Date().toISOString()
-    };
+    // Do not navigate away from the only remaining copy of an unacknowledged answer.
+    await blockPolling("任务 " + job.job_id + " 未确认保存，请先检查工作页和任务状态。 " + err.message);
   } finally {
-    if (hbTimer) clearInterval(hbTimer);
+    if (timer) clearInterval(timer);
+    checkCurrentJob = null;
     currentJob = null;
     currentProgress = "";
-    if (connectionState === "busy") {
-      connectionState = "idle";
-    }
+    if (connectionState === "busy") connectionState = "idle";
   }
 }
 
@@ -335,7 +368,8 @@ async function startPollLoop() {
     while (true) {
       const cfg = await getConfig();
       if (cfg.paused) {
-        connectionState = "paused";
+        connectionState = cfg.blockedReason ? "blocked" : "paused";
+        lastError = cfg.blockedReason;
         await sleep(3000);
         continue;
       }
@@ -365,6 +399,14 @@ async function startPollLoop() {
           continue;
         }
 
+        const latest = await getConfig();
+        if (latest.paused || latest.token !== cfg.token || latest.serverUrl !== cfg.serverUrl) {
+          if (res.json.job) {
+            await apiRequest(cfg, "/api/worker/jobs/" + encodeURIComponent(res.json.job.job_id) + "/requeue",
+              { method: "POST", body: {} });
+          }
+          continue;
+        }
         backoffMs = 2000;
         lastError = "";
         if (connectionState !== "blocked") {
@@ -410,6 +452,16 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (!msg || typeof msg !== "object") return false;
 
+  if (msg.type === "CHECK_JOB") {
+    if (!checkCurrentJob || currentJob?.job_id !== msg.jobId) {
+      sendResponse({ allowed: false });
+      return false;
+    }
+    checkCurrentJob().then(allowed => sendResponse({ allowed }))
+      .catch(err => sendResponse({ allowed: false, error: err.message }));
+    return true;
+  }
+
   if (msg.type === "JOB_PROGRESS") {
     if (currentJob && msg.jobId === currentJob.job_id) {
       currentProgress = msg.progress || currentProgress;
@@ -424,8 +476,8 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         serverUrl: cfg.serverUrl,
         hasToken: Boolean(cfg.token),
         paused: cfg.paused,
-        connectionState,
-        lastError,
+        connectionState: cfg.blockedReason ? "blocked" : cfg.paused ? "paused" : connectionState,
+        lastError: cfg.blockedReason || lastError,
         currentJob: currentJob
           ? { job_id: currentJob.job_id, mode: currentJob.mode, progress: currentProgress }
           : null,
@@ -453,7 +505,8 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg.type === "TOGGLE_PAUSE") {
     getConfig().then(async (cfg) => {
       const nextPaused = !cfg.paused;
-      await chrome.storage.local.set({ paused: nextPaused });
+      await chrome.storage.local.set({ paused: nextPaused, blockedReason: "" });
+      lastError = "";
       connectionState = nextPaused ? "paused" : "idle";
       if (!nextPaused) startPollLoop();
       sendResponse({ ok: true, paused: nextPaused });
@@ -486,7 +539,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   }
 
   if (msg.type === "OPEN_WORKER_TAB") {
-    ensureWorkerTab(GEMINI_APP_URL, true)
+    openWorkerTab()
       .then((tabId) => sendResponse({ ok: true, tabId }))
       .catch((err) => sendResponse({ ok: false, error: String(err) }));
     return true;

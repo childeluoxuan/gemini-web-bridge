@@ -32,8 +32,9 @@ async function refreshState() {
     infoEl.textContent = state.lastError;
   } else if (state.lastJobSummary) {
     const s = state.lastJobSummary;
-    infoEl.className = "status-text ok";
-    infoEl.textContent = `最近完成: ${s.job_id} [${s.status}] (${s.chars || 0} 字, ${s.images || 0} 图)`;
+    infoEl.className = s.error || s.status !== "succeeded" ? "status-text error" : "status-text ok";
+    infoEl.textContent = `最近完成: ${s.job_id} [${s.status}] (${s.chars || 0} 字, ${s.images || 0} 图)` +
+      (s.error ? " · " + s.error : "");
   } else {
     infoEl.className = "status-text";
     infoEl.textContent = state.hasToken

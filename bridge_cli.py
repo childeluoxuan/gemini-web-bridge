@@ -9,6 +9,7 @@ from typing import Any
 from bridge_core import (
     DEFAULT_TIMEOUTS,
     TOKEN_FILE,
+    TERMINAL_STATUSES,
     VALID_MODES,
     VERSION,
     BridgeClient,
@@ -29,6 +30,8 @@ def _compact_job(job: dict[str, Any]) -> dict[str, Any]:
         "job_dir": job.get("job_dir"),
         "result_path": job.get("result_path"),
         "exported_dir": job.get("exported_dir"),
+        "export_status": job.get("export_status"),
+        "export_error": job.get("export_error"),
         "result_chars": job.get("result_chars", 0),
         "attachments": [att.get("path") for att in (job.get("attachments") or [])],
         "images": [img.get("path") for img in (job.get("images") or [])],
@@ -96,7 +99,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_submit.add_argument("--output-dir", default=None, help="Optional extra directory to export outputs into")
     p_submit.add_argument("--timeout", type=int, default=None, help="Job timeout in seconds")
-    p_submit.add_argument("--wait", action="store_true", help="Block until job reaches a terminal state")
+    p_submit.add_argument("--wait", action="store_true", help="Wait for completion and cancel this submission on wait timeout")
+    p_export = sub.add_parser("export", help="Export a completed job without running Gemini again")
+    p_export.add_argument("job_id")
+    p_export.add_argument("--output-dir", help="Defaults to the original export directory")
 
     p_status = sub.add_parser("status", help="Get current job status")
     p_status.add_argument("job_id", help="Job ID")
@@ -170,10 +176,17 @@ def main(argv: list[str] | None = None) -> int:
             if args.wait:
                 wait_limit = args.timeout or DEFAULT_TIMEOUTS[args.mode] + 30
                 job = client.wait_job(job["job_id"], timeout_sec=wait_limit)
+                if job["status"] not in TERMINAL_STATUSES:
+                    job = client.cancel_job(job["job_id"], "CLI submit --wait deadline reached.")
                 _print_output(_compact_job(job), args.json)
                 return _terminal_exit_code(job.get("status"))
             _print_output(_compact_job(job), args.json)
             return 0
+
+        if args.command == "export":
+            job = client.export_job(args.job_id, args.output_dir)
+            _print_output(_compact_job(job), args.json)
+            return 0 if job.get("export_status") == "succeeded" else 1
 
         if args.command == "status":
             job = client.get_job(args.job_id)

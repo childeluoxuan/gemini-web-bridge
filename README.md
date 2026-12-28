@@ -1,4 +1,4 @@
-# Gemini Web Bridge
+# Gemini Web Bridge v1.2.0
 
 > 零第三方依赖的极简本地桥接方案：将长文起草、深度调研、多参考图生图等重活派发给本地 Chrome 中已登录的 `gemini.google.com` 网页端，并将 Markdown 与高清原图自动落盘返回给 AI Agent 或本地脚本。
 
@@ -92,6 +92,12 @@ python bridge_cli.py token
 
 ---
 
+### 从 v1.1 升级
+
+先等正在运行的任务结束，停止旧服务，再启动新版服务。到 `chrome://extensions` 重新加载扩展。旧版服务未注册实例标识，首次切换时请在原终端用 Ctrl+C 停止，或仅停止已确认属于旧服务的进程。原来的 Token 和任务目录可继续使用。
+
+v1.2 每个任务目录只允许一个服务实例。停止脚本仅通知本项目默认 `jobs/` 目录的实例。自定义目录使用 `python bridge_server.py --jobs-dir <目录> --stop`。
+
 ## 使用示例
 
 ### CLI 用法
@@ -145,7 +151,18 @@ python bridge_cli.py --json submit \
 # 查看历史任务与正文
 python bridge_cli.py list
 python bridge_cli.py result <job_id>
+
+# 单独重试导出，可省略 --output-dir 沿用原路径，不重新请求 Gemini
+python bridge_cli.py --json export <job_id> --output-dir ./recovered
 ```
+
+### v1.2 任务结果与异常处理
+
+- `submit --wait` 到达等待期限后会取消本次仍未完成的任务。显式 `--timeout` 同时限定本次等待时长和领取后的执行时长。未指定时，等待期限为模式默认超时加 30 秒。单独执行 `wait <job_id> --timeout ...` 仅结束等待，保留原任务。
+- `status` 记录生成结果。生图需要至少一张通过格式检查的图片，文本和调研需要非空正文，回捞需要正文或图片。终态不受迟到回报影响。取消无法撤回已发往 Gemini 的内容。
+- 成功任务会按需导出。CLI 与 MCP 的相对输出路径基于客户端工作目录。请按任务使用独立目录，同名文件可能被覆盖。检查 `export_status` 和 `export_error`，导出失败时原始产物仍保留在 `jobs/`。单独执行 `export` 失败时返回非零退出码。
+- 续聊时若无法确认历史记录加载完毕，扩展会中止发送。附件逐张确认预览，缺失或重复会中止发送。图片回传超过单次请求限制时自动分片，暂存图片合计上限 256 MiB。
+- “暂停接单”保留当前任务。登录失效、需要人工验证或回传重试仍未获确认时，扩展暂停接单并保留工作页。点击“打开 Gemini 页”检查情况，必要时保存回答并核对任务状态，处理后点击“恢复接单”。已结束任务不会自动重发。
 
 ### 落盘目录结构
 
@@ -162,7 +179,7 @@ jobs/<job_id>/
 
 ### 可选：接入 MCP Server
 
-支持任意标准 stdio MCP 客户端（单次 `wait_sec` 上限 45s，不暴露 Token 读取工具）：
+支持 stdio MCP 客户端（单次 `wait_sec` 上限 45s，不暴露 Token 读取工具）。`gemini_web_submit` 使用 `mode=fetch` 时提供 `conversation_url` 即可，其他模式需要 `prompt`。
 
 ```json
 {
@@ -186,6 +203,8 @@ jobs/<job_id>/
 ### 运行自动化测试
 ```bash
 python -m unittest discover -s tests -v
+# 扩展行为测试仅开发时需要 Node.js 22，无需安装 npm 包
+node --test tests/extension.test.js
 ```
 
 ### Gemini 网页改版如何快速适配？

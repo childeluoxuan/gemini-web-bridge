@@ -151,6 +151,7 @@
       'input-area-v2 button[aria-label*="删除"]',
       'input-area-v2 button[aria-label*="取消"]'
     ],
+    attachmentChipFilenamePattern: /\.(png|jpe?g|webp|gif|bmp|avif|heic|pdf|txt|md)(\s|$)/i,
     attachmentUploadingIndicators: [
       'uploader-file-preview mat-progress-spinner',
       'uploader-file-preview mat-progress-bar',
@@ -160,7 +161,12 @@
       'input-area-v2 mat-progress-spinner',
       'input-area-v2 mat-progress-bar',
       'input-area-v2 [aria-label*="Uploading"]',
-      'input-area-v2 [aria-label*="上传中"]'
+      'input-area-v2 [aria-label*="上传中"]',
+      '[aria-label*="Uploading"]',
+      '[aria-label*="上传中"]',
+      'mat-progress-spinner',
+      'mat-spinner',
+      '[role="progressbar"]'
     ],
     blockedTextPatterns: [
       /verify\s+you\s+are\s+human/i,
