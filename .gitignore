@@ -1,0 +1,13 @@
+.bridge_token
+.bridge_server.pid
+jobs/
+__pycache__/
+*.pyc
+*.pyo
+*.log
+.venv/
+venv/
+.pytest_cache/
+*.egg-info/
+.DS_Store
+Thumbs.db

@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>Gemini Web Bridge</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #111318;
+      --card: #1a1e26;
+      --border: #2a3140;
+      --text: #e8edf5;
+      --muted: #9aa5b8;
+      --accent: #4c8dff;
+      --ok: #38c172;
+      --warn: #f6ad55;
+      --err: #f56565;
+    }
+    body {
+      margin: 0;
+      padding: 14px;
+      width: 320px;
+      font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+    }
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 12px;
+    }
+    h1 {
+      font-size: 14px;
+      margin: 0;
+      font-weight: 600;
+    }
+    .badge {
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      background: var(--card);
+      border: 1px solid var(--border);
+    }
+    .badge.idle { color: var(--ok); border-color: var(--ok); }
+    .badge.busy { color: var(--accent); border-color: var(--accent); }
+    .badge.paused { color: var(--warn); border-color: var(--warn); }
+    .badge.disconnected, .badge.auth_error, .badge.blocked {
+      color: var(--err); border-color: var(--err);
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+      margin-bottom: 10px;
+    }
+    label {
+      display: block;
+      font-size: 11px;
+      color: var(--muted);
+      margin-bottom: 4px;
+    }
+    input {
+      width: 100%;
+      box-sizing: border-box;
+      padding: 7px 8px;
+      margin-bottom: 8px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      font-size: 12px;
+    }
+    .row {
+      display: flex;
+      gap: 6px;
+    }
+    button {
+      flex: 1;
+      padding: 7px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: #232936;
+      color: var(--text);
+      cursor: pointer;
+      font-size: 12px;
+      font-weight: 500;
+    }
+    button.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+    }
+    button:hover { opacity: 0.92; }
+    .status-text {
+      font-size: 12px;
+      color: var(--muted);
+      word-break: break-word;
+    }
+    .status-text.error { color: var(--err); }
+    .status-text.ok { color: var(--ok); }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <h1>Gemini Web Bridge</h1>
+    <span id="stateBadge" class="badge">...</span>
+  </div>
+
+  <div class="card">
+    <label for="serverUrl">本地桥接地址</label>
+    <input id="serverUrl" type="text" placeholder="http://127.0.0.1:18765" />
+
+    <label for="token">Bearer Token（运行 python bridge_cli.py token 获取）</label>
+    <input id="token" type="password" placeholder="粘贴 .bridge_token 中的密钥" />
+
+    <div class="row">
+      <button id="saveBtn" class="primary">保存配置</button>
+      <button id="testBtn">测试连接</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="row" style="margin-bottom: 8px;">
+      <button id="pauseBtn">暂停接单</button>
+      <button id="openTabBtn">打开 Gemini 页</button>
+    </div>
+    <div id="infoText" class="status-text">正在读取状态...</div>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>
