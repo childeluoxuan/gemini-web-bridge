@@ -54,13 +54,18 @@ async function page(options = {}) {
       if (file.name === options.reject || (options.retry === file.name && event.type === "paste")) continue;
       uploaded.push(file.name);
       if (options.chipMode) {
-        // Simulate Gemini 2026 UI: .png renamed to .jpg chip button + edit/close buttons, optional spinner
+        // Simulate Gemini 2026 UI: chips sit inside <side-navigation-v2> -> <bard-sidenav-content>
+        // (must NOT be excluded!), while .png is renamed to .jpg + edit/close buttons.
+        const inMainShell = sel =>
+          sel.split(",").map(s => s.trim()).some(s =>
+            s === "side-navigation-v2" || s === "bard-sidenav-container" || s === "bard-sidenav-content"
+          ) ? { tagName: "SIDE-NAVIGATION-V2" } : null;
         const chipName = file.name.replace(/\.png$/i, ".jpg");
-        chipButtons.push({ ...box, innerText: chipName });
-        chipButtons.push({ ...box, innerText: "edit" });
-        chipButtons.push({ ...box, innerText: "close" });
+        chipButtons.push({ ...box, innerText: chipName, closest: inMainShell });
+        chipButtons.push({ ...box, innerText: "edit", closest: inMainShell });
+        chipButtons.push({ ...box, innerText: "close", closest: inMainShell });
         if (options.uploadSpinnerTicks) {
-          spinners.push({ ...box, ticksLeft: options.uploadSpinnerTicks });
+          spinners.push({ ...box, ticksLeft: options.uploadSpinnerTicks, closest: inMainShell });
         }
         continue;
       }
@@ -80,7 +85,13 @@ async function page(options = {}) {
         case "uploader-file-preview": return previews;
         case 'input-area-v2 img[src^="blob:"]': return thumbs;
         case 'button, [role="button"]': return [
-          ...(options.sidenavChip ? [{ ...box, innerText: "old_chat_photo.jpg", closest: sel => sel.includes("bard-sidenav") }] : []),
+          ...(options.sidenavChip ? [{
+            ...box,
+            innerText: "old_chat_photo.jpg",
+            closest: sel => sel.split(",").map(s => s.trim()).includes("bard-sidenav")
+              ? { tagName: "BARD-SIDENAV" }
+              : null
+          }] : []),
           ...chipButtons
         ];
         case "mat-progress-spinner": {
@@ -179,6 +190,20 @@ test("Gemini 2026 filename chips (.png -> .jpg) + spinner verify single paste wi
     "char_protagonist_sheet.webp",
     "loc_hub_duty_room_night.webp"
   ]);
+});
+test("attachment upload failure diagnostics include content_version and chip_candidates", async () => {
+  const result = await page({
+    files: ["kf_01_start.png"],
+    reject: "kf_01_start.png",
+    sidenavChip: true
+  });
+  assert.equal(result.res.status, "failed");
+  const diag = result.res.diagnostics.attachment_upload;
+  assert.equal(diag.content_version, "1.2.1");
+  assert.equal(diag.chip_candidates.length, 1);
+  assert.equal(diag.chip_candidates[0].text, "old_chat_photo.jpg");
+  assert.equal(diag.chip_candidates[0].excluded, true);
+  assert.equal(diag.chip_candidates[0].excluded_by, "bard-sidenav");
 });
 test("check cancellation before upload and immediately before sending", async () => {
   for (const options of [{ disallow: 2, files: ["a.png"] }, { disallow: 3 }, { stop: "j1" }]) {

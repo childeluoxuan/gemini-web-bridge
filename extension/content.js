@@ -5,6 +5,9 @@
   globalThis.__GEMINI_BRIDGE_CONTENT_LOADED__ = true;
 
   const S = () => globalThis.GEMINI_BRIDGE_SELECTORS;
+  const CONTENT_VERSION = "1.2.1";
+  const EXCLUDED_ATTACHMENT_SELECTOR =
+    'bard-sidenav, [role="navigation"], model-response, user-query, [data-message-author-role="model"], [data-message-author-role="user"]';
   let activeAbort = false;
   let activeJobId = null;
 
@@ -575,33 +578,64 @@
     });
   }
 
-  function isInsideExcludedAttachmentArea(el) {
-    if (!el || !el.closest) return false;
-    return Boolean(
-      el.closest(
-        'bard-sidenav, side-navigation-v2, nav, model-response, user-query, [data-message-author-role="model"], [data-message-author-role="user"]'
-      )
-    );
+  function getExcludedAttachmentMatch(el) {
+    if (!el || !el.closest) return null;
+    // NOTE: Do NOT exclude `side-navigation-v2` or `bard-sidenav-container` — in Gemini 2026
+    // those are root shell wrappers containing BOTH `<bard-sidenav>` and `<bard-sidenav-content>`!
+    const matched = el.closest(EXCLUDED_ATTACHMENT_SELECTOR);
+    if (!matched) return null;
+    return (matched.tagName || "").toLowerCase() || matched.getAttribute?.("role") || "excluded";
   }
 
-  function getAttachmentChipButtons() {
+  function isInsideExcludedAttachmentArea(el) {
+    return Boolean(getExcludedAttachmentMatch(el));
+  }
+
+  function inspectAttachmentChipCandidates() {
     const extPattern =
       S().attachmentChipFilenamePattern ||
       /\.(png|jpe?g|webp|gif|bmp|avif|heic|pdf|txt|md)(\s|$)/i;
-    const chips = new Set();
+    const out = [];
     for (const el of deepQueryAll('button, [role="button"]')) {
-      if (!isVisible(el) || isInsideExcludedAttachmentArea(el)) continue;
-      const text = (
-        (el.innerText || el.textContent || "") +
-        " " +
-        (el.getAttribute("aria-label") || "")
-      ).trim();
-      if (!text || text.length > 160) continue;
-      if (extPattern.test(text)) {
-        chips.add(el);
+      const rawText = (el.innerText || el.textContent || "").trim();
+      const ariaLabel = (el.getAttribute?.("aria-label") || "").trim();
+      const combined = (rawText + " " + ariaLabel).trim();
+      if (!combined || combined.length > 160) continue;
+      if (!extPattern.test(combined)) continue;
+      const excludedBy = getExcludedAttachmentMatch(el);
+      out.push({
+        el,
+        text: rawText,
+        aria_label: ariaLabel || null,
+        visible: isVisible(el),
+        excluded: Boolean(excludedBy),
+        excluded_by: excludedBy
+      });
+    }
+    return out;
+  }
+
+  function getAttachmentChipButtons() {
+    const chips = new Set();
+    for (const item of inspectAttachmentChipCandidates()) {
+      if (item.visible && !item.excluded) {
+        chips.add(item.el);
       }
     }
     return [...chips];
+  }
+
+  function collectAttachmentUploadDiagnostics(expectedCount, beforeCount, attempts) {
+    const candidates = inspectAttachmentChipCandidates().map(({ el: _el, ...info }) => info);
+    return {
+      content_version: CONTENT_VERSION,
+      expected_count: expectedCount,
+      before_count: beforeCount,
+      final_count: countAttachmentPreviews(),
+      file_inputs_found: deepQueryAll((S().fileInputs || ['input[type="file"]']).join(", ")).length,
+      chip_candidates: candidates,
+      attempts
+    };
   }
 
   function countAttachmentPreviews() {
@@ -763,7 +797,11 @@
       if (!verified) {
         const error = "Could not verify a single upload of attachment #" + (index + 1);
         warnings.push(error);
-        return { ok: false, error, details: { expected_count: expectedCount, attempts } };
+        return {
+          ok: false,
+          error,
+          details: collectAttachmentUploadDiagnostics(expectedCount, beforeCount, attempts)
+        };
       }
     }
     return { ok: true, expectedPreviews: beforeCount + expectedCount };

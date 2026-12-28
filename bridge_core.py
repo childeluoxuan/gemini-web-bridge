@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 18765
 BASE_DIR = Path(__file__).resolve().parent

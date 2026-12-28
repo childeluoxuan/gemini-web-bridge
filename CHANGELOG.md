@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.2.1] - 2026-12-28
+
+### Fixed
+- Remove `side-navigation-v2` from attachment exclusion selector (`side-navigation-v2` is the root shell wrapping both `<bard-sidenav>` and `<bard-sidenav-content>` in Gemini 2026, which caused `countAttachmentPreviews()` to exclude composer filename chips).
+- Add `content_version`, `before_count`, `final_count`, `file_inputs_found`, and `chip_candidates` (with `excluded` / `excluded_by`) to `diagnostics.attachment_upload`.
+
 ## [1.2.0] - 2026-12-28
 
 ### Fixed
